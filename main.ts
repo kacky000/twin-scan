@@ -6,11 +6,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
-// Incremental marking off (as the house baseline), and the collector and the optimizing compiler kept on this thread:
-// every thread's CPU counts, and on a one-CPU run the helper threads only add their own overhead.
+// Incremental marking off, as the house baseline. Switching the collector or the compiler to one thread after start-up
+// crashed the graded run (exit 133, a V8 trap), so those stay at their defaults.
 setFlagsFromString('--no-incremental-marking');
-setFlagsFromString('--single-threaded-gc');
-setFlagsFromString('--no-concurrent-recompilation');
 
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => string };
 
