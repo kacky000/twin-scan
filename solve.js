@@ -156,6 +156,8 @@ let tails = new Int32Array(1 << 14);
 let prevIdx = new Int32Array(1 << 14);
 let tailIdx = new Int32Array(1 << 14);
 let vScratch = new Int32Array(1 << 14);
+let onlyA = new Int32Array(1 << 16);
+let onlyB = new Int32Array(1 << 16);
 
 /**
  * A tighter bound: keep the lines that occur exactly once in each text and whose order agrees in both (the longest
@@ -239,12 +241,15 @@ const ended = new Int32Array(2);
  * A function of its own, so V8 optimizes it whole instead of re-entering one long loop each round.
  * True when a path reaches both ends (ended holds it).
  */
-function round(d, L, prev, at, n, m, A, B, iLo, iHi) {
+function round(d, L, prev, at, n, m, A, B, iLo, iHi, UA, UB, U) {
   // Round d - 1 sits at L[prev .. prev + d - 1] (diagonals -(d-1) .. d-1, step 2), round d goes to L[at .. at + d].
   // Diagonal k = -d + 2i reads round d - 1's i - 1 (k - 1, a deletion) and i (k + 1, an insertion); the two ends
   // read one. Only the furthest point is kept: which edit won is replayed from these same values at read-back.
-  // Only i in [iLo, iHi] is worked: the cone that can still reach the end within the bound (see search).
+  // Only i in [iLo, iHi] is worked (the cone and the cells still alive, see search), and a point that cannot reach
+  // the end within U edits (d + lowerBound > U) is dropped. alive[] gets the first and last cell kept.
   const endK = n - m;
+  let first = -1;
+  let last = -2;
   // i = 0, k = -d: only an insertion from k + 1.
   if (iLo === 0) {
     const add = L[prev];
@@ -253,7 +258,8 @@ function round(d, L, prev, at, n, m, A, B, iLo, iHi) {
     else {
       while (A[ox + 1] === B[ox + 1 + d]) ox++;
       if (ox === n - 1 && -d === endK) { ended[0] = -d; ended[1] = ox; return true; }
-      L[at] = ox;
+      if (d + lowerBound(UA[ox + 1], UB[ox + 1 + d], endK + d) > U) L[at] = NEG;
+      else { L[at] = ox; first = 0; last = 0; }
     }
   }
   const from = iLo > 1 ? iLo : 1;
@@ -268,7 +274,17 @@ function round(d, L, prev, at, n, m, A, B, iLo, iHi) {
     if (ox < -1) { L[at + i] = NEG; continue; }
     while (A[ox + 1] === B[ox + 1 - k]) ox++;
     if (ox === n - 1 && k === endK) { ended[0] = k; ended[1] = ox; return true; }
+    // The bound, inline: delta more deletions than insertions remain, and the lines found nowhere in the other
+    // text must all go: insertions >= max(onlyB, onlyA - delta, -delta).
+    const delta = endK - k;
+    const ua = UA[ox + 1] - delta;
+    const ub = UB[ox + 1 - k];
+    let ins = ub > ua ? ub : ua;
+    if (ins < -delta) ins = -delta;
+    if (d + 2 * ins + delta > U) { L[at + i] = NEG; continue; }
     L[at + i] = ox;
+    if (first < 0) first = i;
+    last = i;
   }
   // i = d, k = d: only a deletion from k - 1.
   if (iHi === d) {
@@ -278,10 +294,28 @@ function round(d, L, prev, at, n, m, A, B, iLo, iHi) {
     else {
       while (A[ox + 1] === B[ox + 1 - d]) ox++;
       if (ox === n - 1 && d === endK) { ended[0] = d; ended[1] = ox; return true; }
-      L[at + d] = ox;
+      if (d + lowerBound(UA[ox + 1], UB[ox + 1 - d], endK - d) > U) L[at + d] = NEG;
+      else { L[at + d] = ox; if (first < 0) first = d; last = d; }
     }
   }
+  alive[0] = first;
+  alive[1] = last;
   return false;
+}
+
+/** The first and last cell a round kept (-1 and -2 when none). */
+const alive = new Int32Array(2);
+
+/**
+ * A lower bound on the edits left from a point: `delta` more deletions than insertions remain (the remaining lengths
+ * differ by that), and every remaining line whose text never occurs in the other text must be deleted (onlyA of them)
+ * or inserted (onlyB).
+ */
+function lowerBound(onlyA, onlyB, delta) {
+  let ins = onlyB;
+  if (onlyA - delta > ins) ins = onlyA - delta;
+  if (-delta > ins) ins = -delta;
+  return 2 * ins + delta;
 }
 
 /**
@@ -328,14 +362,33 @@ function search(lo, n, m, snakes) {
   // exactly the values the full search would for every cell that can matter, the end cell included.
   const U = Math.min(maxEdit, upperBound(A, B, n, m), anchoredBound(A, B, n, m, lineKinds));
   const endK = n - m;
+  // The lower bound's tables (countA and countB were just filled by anchoredBound): onlyA[x] counts the lines of
+  // A[x..n) whose text B never holds, onlyB[y] the same for B. A point whose bound says it cannot finish within U is
+  // dropped; that only ever lowers points no shortest path goes through, and never changes which edit a point on the
+  // final path came by (its own predecessor is never dropped, and the other candidate only gets smaller).
+  onlyA = room(onlyA, n + 2);
+  onlyB = room(onlyB, m + 2);
+  const UA = onlyA;
+  const UB = onlyB;
+  UA[n] = 0;
+  for (let i = n - 1; i >= 0; i--) UA[i] = UA[i + 1] + (countB[A[i]] === 0 ? 1 : 0);
+  UB[m] = 0;
+  for (let j = m - 1; j >= 0; j--) UB[j] = UB[j + 1] + (countA[B[j]] === 0 ? 1 : 0);
+  let aliveLo = 0;
+  let aliveHi = 0;
   for (let d = 1; d <= maxEdit; d++) {
     if (logLen + d + 1 > log.length) log = grow(log, logLen + d + 1);
     const slack = U - d;
     const kLo = Math.max(-d, endK - slack);
     const kHi = Math.min(d, endK + slack);
-    const iLo = (kLo + d + 1) >> 1;
-    const iHi = (kHi + d) >> 1;
-    if (round(d, log, logLen - d, logLen, n, m, A, B, iLo, iHi)) { endD = d; break; }
+    const iLo = Math.max((kLo + d + 1) >> 1, aliveLo);
+    const iHi = Math.min((kHi + d) >> 1, aliveHi + 1);
+    if (round(d, log, logLen - d, logLen, n, m, A, B, iLo, iHi, UA, UB, U)) { endD = d; break; }
+    aliveLo = alive[0];
+    aliveHi = alive[1];
+    // The next round reads one cell past each end of this one's kept cells: make those reads see no path.
+    if (aliveLo > 0) log[logLen + aliveLo - 1] = NEG;
+    if (aliveLo >= 0 && aliveHi + 1 <= d) log[logLen + aliveHi + 1] = NEG;
     logLen += d + 1;
   }
   if (endD < 0) throw new Error('twin-scan: the search ended without reaching both ends');

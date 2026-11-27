@@ -6,7 +6,11 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
+// Incremental marking off (as the house baseline), and the collector and the optimizing compiler kept on this thread:
+// every thread's CPU counts, and on a one-CPU run the helper threads only add their own overhead.
 setFlagsFromString('--no-incremental-marking');
+setFlagsFromString('--single-threaded-gc');
+setFlagsFromString('--no-concurrent-recompilation');
 
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => string };
 
