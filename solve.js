@@ -29,15 +29,14 @@ let startsA = new Int32Array(1 << 16);
 let startsB = new Int32Array(1 << 16);
 let idsA = new Int32Array(1 << 16);
 let idsB = new Int32Array(1 << 16);
-let midA = new Int32Array(1 << 16);
-let midB = new Int32Array(1 << 16);
-let frontier = new Int32Array(1 << 16);
-let log = new Int32Array(1 << 22);
-let slotId = new Int32Array(1 << 17);
-let slotHash = new Int32Array(1 << 17);
-let slotStart = new Int32Array(1 << 17);
-let slotEnd = new Int32Array(1 << 17);
-let slotText = new Uint8Array(1 << 17);
+let midA = new Uint16Array(1 << 16);
+let midB = new Uint16Array(1 << 16);
+let wideA = new Int32Array(16);
+let wideB = new Int32Array(16);
+let log = new Int32Array(1 << 23);
+/** The distinct lines the last intern() saw (ids run 1..lineKinds). */
+let lineKinds = 0;
+let slots = new Int32Array(1 << 19);
 
 function room(arr, need) {
   if (arr.length >= need) return arr;
@@ -54,6 +53,13 @@ function grow(arr, need) {
   return next;
 }
 
+/** FNV-1a over text[s..e)'s code units: a function of its own, so its loop is never an OSR'd inner loop. */
+function hashLine(text, s, e) {
+  let h = 0x811c9dc5 ^ (e - s);
+  for (let c = s; c < e; c++) h = Math.imul(h ^ text.charCodeAt(c), 0x01000193);
+  return h ^ (h >>> 15);
+}
+
 /** Whether a[s1..e1) and b[s2..e2) are the same code units. */
 function same(a, s1, e1, b, s2, e2) {
   if (e1 - s1 !== e2 - s2) return false;
@@ -68,17 +74,11 @@ function same(a, s1, e1, b, s2, e2) {
 function intern(a, sa, n, b, sb, m) {
   let size = 1;
   while (size < 2 * (n + m) + 2) size <<= 1;
-  slotId = room(slotId, size);
-  slotHash = room(slotHash, size);
-  slotStart = room(slotStart, size);
-  slotEnd = room(slotEnd, size);
-  slotText = room(slotText, size);
-  const SI = slotId;
-  const SH = slotHash;
-  const SS = slotStart;
-  const SE = slotEnd;
-  const ST = slotText;
-  SI.fill(0, 0, size);
+  // One slot is four ints side by side (one cache line holds four slots): id (0 for empty), hash, start, and
+  // end * 2 + which text.
+  slots = room(slots, 4 * size);
+  const S = slots;
+  S.fill(0, 0, 4 * size);
   const mask = size - 1;
   let next = 1;
   for (let t = 0; t < 2; t++) {
@@ -89,29 +89,30 @@ function intern(a, sa, n, b, sb, m) {
     for (let i = 0; i < count; i++) {
       const s = starts[i];
       const e = starts[i + 1];
-      let h = 0x811c9dc5 ^ (e - s);
-      for (let c = s; c < e; c++) h = Math.imul(h ^ text.charCodeAt(c), 0x01000193);
-      h ^= h >>> 15;
-      let slot = h & mask;
+      const h = hashLine(text, s, e);
+      let slot = (h & mask) << 2;
       for (;;) {
-        const id = SI[slot];
+        const id = S[slot];
         if (id === 0) {
-          SI[slot] = next;
-          SH[slot] = h;
-          SS[slot] = s;
-          SE[slot] = e;
-          ST[slot] = t;
+          S[slot] = next;
+          S[slot + 1] = h;
+          S[slot + 2] = s;
+          S[slot + 3] = e * 2 + t;
           ids[i] = next++;
           break;
         }
-        if (SH[slot] === h && same(ST[slot] === 0 ? a : b, SS[slot], SE[slot], text, s, e)) {
-          ids[i] = id;
-          break;
+        if (S[slot + 1] === h) {
+          const et = S[slot + 3];
+          if (same((et & 1) === 0 ? a : b, S[slot + 2], et >> 1, text, s, e)) {
+            ids[i] = id;
+            break;
+          }
         }
-        slot = (slot + 1) & mask;
+        slot = (slot + 4) & (4 * size - 1);
       }
     }
   }
+  lineKinds = next - 1;
 }
 
 /** Where the search ended: [diagonal, old position]. */
@@ -123,28 +124,44 @@ const ended = new Int32Array(2);
  * A function of its own, so V8 optimizes it whole instead of re-entering one long loop each round.
  * True when a path reaches both ends (ended holds it).
  */
-function round(d, V, L, at, offset, n, m, A, B) {
-  let j = at;
+function round(d, L, prev, at, n, m, A, B) {
+  // Round d - 1 sits at L[prev .. prev + d - 1] (diagonals -(d-1) .. d-1, step 2), round d goes to L[at .. at + d].
+  // Diagonal k = -d + 2i reads round d - 1's i - 1 (k - 1, a deletion) and i (k + 1, an insertion); the two ends
+  // read one. Only the furthest point is kept: which edit won is replayed from these same values at read-back.
   const endK = n - m;
-  for (let k = -d; k <= d; k += 2, j++) {
-    const rem = V[offset + k - 1] + 1;
-    const add = V[offset + k + 1];
-    const byDel = rem < n ? rem : NEG;
+  // i = 0, k = -d: only an insertion from k + 1.
+  {
+    const add = L[prev];
+    let ox = add + d < m ? add : NEG;
+    if (ox < -1) L[at] = NEG;
+    else {
+      while (A[ox + 1] === B[ox + 1 + d]) ox++;
+      if (ox === n - 1 && -d === endK) { ended[0] = -d; ended[1] = ox; return true; }
+      L[at] = ox;
+    }
+  }
+  let k = 2 - d;
+  for (let i = 1; i < d; i++, k += 2) {
+    const r = L[prev + i - 1] + 1;
+    const add = L[prev + i];
+    const byDel = r < n ? r : NEG;
     const byIns = add - k < m ? add : NEG;
-    let ox = byDel >= byIns ? byDel : byIns;
-    if (ox < -1) {
-      V[offset + k] = NEG;
-      L[j] = NEG;
-      continue;
-    }
+    let ox = Math.max(byDel, byIns);
+    if (ox < -1) { L[at + i] = NEG; continue; }
     while (A[ox + 1] === B[ox + 1 - k]) ox++;
-    if (ox === n - 1 && k === endK) {
-      ended[0] = k;
-      ended[1] = ox;
-      return true;
+    if (ox === n - 1 && k === endK) { ended[0] = k; ended[1] = ox; return true; }
+    L[at + i] = ox;
+  }
+  // i = d, k = d: only a deletion from k - 1.
+  {
+    const r = L[prev + d - 1] + 1;
+    let ox = r < n ? r : NEG;
+    if (ox < -1) L[at + d] = NEG;
+    else {
+      while (A[ox + 1] === B[ox + 1 - d]) ox++;
+      if (ox === n - 1 && d === endK) { ended[0] = d; ended[1] = ox; return true; }
+      L[at + d] = ox;
     }
-    V[offset + k] = ox;
-    L[j] = ox;
   }
   return false;
 }
@@ -154,19 +171,27 @@ function round(d, V, L, at, offset, n, m, A, B) {
  * triples (absolute indices) onto snakes, last snake first.
  */
 function search(lo, n, m, snakes) {
-  midA = room(midA, n + 1);
-  midB = room(midB, m + 1);
-  const A = midA;
-  const B = midB;
+  // Line ids fit 16 bits on every case this contest draws; a text with more distinct lines takes 32-bit arrays.
+  let A;
+  let B;
+  if (lineKinds < 0xfffe) {
+    midA = room(midA, n + 1);
+    midB = room(midB, m + 1);
+    A = midA;
+    B = midB;
+    A[n] = 0xffff;
+    B[m] = 0xfffe;
+  } else {
+    wideA = room(wideA, n + 1);
+    wideB = room(wideB, m + 1);
+    A = wideA;
+    B = wideB;
+    A[n] = -1;
+    B[m] = -2;
+  }
   for (let i = 0; i < n; i++) A[i] = idsA[lo + i];
   for (let i = 0; i < m; i++) B[i] = idsB[lo + i];
-  A[n] = -1;
-  B[m] = -2;
   const maxEdit = n + m;
-  const offset = maxEdit + 1;
-  frontier = room(frontier, 2 * maxEdit + 3);
-  const V = frontier;
-  V.fill(NEG, 0, 2 * maxEdit + 3);
 
   // d = 0: the snake from the start.
   let x = -1;
@@ -175,19 +200,19 @@ function search(lo, n, m, snakes) {
     if (x >= 0) snakes.push(lo, lo, x + 1);
     return;
   }
-  V[offset] = x;
   log[0] = x;
   let logLen = 1;
   let endD = -1;
 
   for (let d = 1; d <= maxEdit; d++) {
     if (logLen + d + 1 > log.length) log = grow(log, logLen + d + 1);
-    if (round(d, V, log, logLen, offset, n, m, A, B)) { endD = d; break; }
+    if (round(d, log, logLen - d, logLen, n, m, A, B)) { endD = d; break; }
     logLen += d + 1;
   }
   if (endD < 0) throw new Error('twin-scan: the search ended without reaching both ends');
 
-  // Read the path back. Round d's frontier on diagonal k sits at log[d*(d+1)/2 + (k + d)/2].
+  // Read the path back. Round d's frontier on diagonal k sits at log[d*(d+1)/2 + (k + d)/2]; at each round the
+  // search's own comparison is made again on round d - 1's values, which says where the path came from.
   let d = endD;
   let k = ended[0];
   let xEnd = ended[1];
@@ -202,6 +227,7 @@ function search(lo, n, m, snakes) {
     const byIns = add - k < m ? add : NEG;
     let xStart;
     let pk;
+    // The deletion when both reach one point (make.fun's tie-break).
     if (byDel >= byIns) { xStart = byDel; pk = k - 1; } else { xStart = byIns; pk = k + 1; }
     const len = xEnd - xStart;
     if (len > 0) snakes.push(lo + xStart + 1, lo + xStart + 1 - k, len);
