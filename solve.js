@@ -115,6 +115,121 @@ function intern(a, sa, n, b, sb, m) {
   lineKinds = next - 1;
 }
 
+/**
+ * The cost (deletions plus insertions) of a quick valid edit script of A[0..n) into B[0..m): walk both, keep equal
+ * lines, and at a mismatch jump to the nearest point (fewest lines skipped) where two lines in a row agree again,
+ * looking up to WINDOW lines ahead; failing that, replace one line. Any valid script's cost bounds the shortest one.
+ */
+const WINDOW = 96;
+function upperBound(A, B, n, m) {
+  let i = 0;
+  let j = 0;
+  let cost = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { i++; j++; continue; }
+    let found = false;
+    for (let s = 1; s <= WINDOW && !found; s++) {
+      for (let di = 0; di <= s; di++) {
+        const a = i + di;
+        const b = j + s - di;
+        if (a >= n || b >= m) continue;
+        if (A[a] === B[b] && (a + 1 >= n || b + 1 >= m || A[a + 1] === B[b + 1])) {
+          cost += s;
+          i = a;
+          j = b;
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) { i++; j++; cost += 2; }
+  }
+  return cost + (n - i) + (m - j);
+}
+
+let countA = new Int32Array(1 << 16);
+let countB = new Int32Array(1 << 16);
+let posB = new Int32Array(1 << 16);
+let anchorA = new Int32Array(1 << 14);
+let anchorB = new Int32Array(1 << 14);
+let tails = new Int32Array(1 << 14);
+let prevIdx = new Int32Array(1 << 14);
+let tailIdx = new Int32Array(1 << 14);
+let vScratch = new Int32Array(1 << 14);
+
+/**
+ * A tighter bound: keep the lines that occur exactly once in each text and whose order agrees in both (the longest
+ * increasing run of such pairs, as patience diff picks them), then add up the exact shortest edit cost of each gap
+ * between them. That is the cost of a real edit script (the anchors kept, each gap edited optimally), so it bounds
+ * the shortest script too; on these texts it is within a few edits of it.
+ */
+function anchoredBound(A, B, n, m, kinds) {
+  countA = room(countA, kinds + 2);
+  countB = room(countB, kinds + 2);
+  posB = room(posB, kinds + 2);
+  countA.fill(0, 0, kinds + 2);
+  countB.fill(0, 0, kinds + 2);
+  for (let i = 0; i < n; i++) countA[A[i]]++;
+  for (let j = 0; j < m; j++) { countB[B[j]]++; posB[B[j]] = j; }
+  anchorA = room(anchorA, n + 1);
+  anchorB = room(anchorB, n + 1);
+  let p = 0;
+  for (let i = 0; i < n; i++) {
+    const id = A[i];
+    if (countA[id] === 1 && countB[id] === 1) { anchorA[p] = i; anchorB[p] = posB[id]; p++; }
+  }
+  // Longest increasing subsequence of anchorB (patience sorting), keeping its members.
+  tails = room(tails, p + 1);
+  tailIdx = room(tailIdx, p + 1);
+  prevIdx = room(prevIdx, p + 1);
+  let len = 0;
+  for (let t = 0; t < p; t++) {
+    const v = anchorB[t];
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (tails[mid] < v) lo = mid + 1; else hi = mid; }
+    tails[lo] = v;
+    tailIdx[lo] = t;
+    prevIdx[t] = lo > 0 ? tailIdx[lo - 1] : -1;
+    if (lo === len) len++;
+  }
+  // Walk the chain back, summing each gap's cost from its end.
+  let cost = 0;
+  let ea = n;
+  let eb = m;
+  for (let t = len > 0 ? tailIdx[len - 1] : -1; ; t = prevIdx[t]) {
+    const sa = t >= 0 ? anchorA[t] + 1 : 0;
+    const sb = t >= 0 ? anchorB[t] + 1 : 0;
+    cost += editCost(A, sa, ea, B, sb, eb);
+    if (t < 0) break;
+    ea = anchorA[t];
+    eb = anchorB[t];
+  }
+  return cost;
+}
+
+/** The shortest edit cost of A[sa..ea) into B[sb..eb), by Myers's greedy search (the cost only). */
+function editCost(A, sa, ea, B, sb, eb) {
+  const n = ea - sa;
+  const m = eb - sb;
+  if (n === 0 || m === 0) return n + m;
+  const max = n + m;
+  vScratch = room(vScratch, 2 * max + 3);
+  const V = vScratch;
+  const off = max + 1;
+  V[off + 1] = 0;
+  for (let d = 0; d <= max; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && V[off + k - 1] < V[off + k + 1]) ? V[off + k + 1] : V[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && A[sa + x] === B[sb + y]) { x++; y++; }
+      V[off + k] = x;
+      if (x >= n && y >= m) return d;
+    }
+  }
+  return max;
+}
+
 /** Where the search ended: [diagonal, old position]. */
 const ended = new Int32Array(2);
 
@@ -124,13 +239,14 @@ const ended = new Int32Array(2);
  * A function of its own, so V8 optimizes it whole instead of re-entering one long loop each round.
  * True when a path reaches both ends (ended holds it).
  */
-function round(d, L, prev, at, n, m, A, B) {
+function round(d, L, prev, at, n, m, A, B, iLo, iHi) {
   // Round d - 1 sits at L[prev .. prev + d - 1] (diagonals -(d-1) .. d-1, step 2), round d goes to L[at .. at + d].
   // Diagonal k = -d + 2i reads round d - 1's i - 1 (k - 1, a deletion) and i (k + 1, an insertion); the two ends
   // read one. Only the furthest point is kept: which edit won is replayed from these same values at read-back.
+  // Only i in [iLo, iHi] is worked: the cone that can still reach the end within the bound (see search).
   const endK = n - m;
   // i = 0, k = -d: only an insertion from k + 1.
-  {
+  if (iLo === 0) {
     const add = L[prev];
     let ox = add + d < m ? add : NEG;
     if (ox < -1) L[at] = NEG;
@@ -140,8 +256,10 @@ function round(d, L, prev, at, n, m, A, B) {
       L[at] = ox;
     }
   }
-  let k = 2 - d;
-  for (let i = 1; i < d; i++, k += 2) {
+  const from = iLo > 1 ? iLo : 1;
+  const to = iHi < d - 1 ? iHi : d - 1;
+  let k = 2 * from - d;
+  for (let i = from; i <= to; i++, k += 2) {
     const r = L[prev + i - 1] + 1;
     const add = L[prev + i];
     const byDel = r < n ? r : NEG;
@@ -153,7 +271,7 @@ function round(d, L, prev, at, n, m, A, B) {
     L[at + i] = ox;
   }
   // i = d, k = d: only a deletion from k - 1.
-  {
+  if (iHi === d) {
     const r = L[prev + d - 1] + 1;
     let ox = r < n ? r : NEG;
     if (ox < -1) L[at + d] = NEG;
@@ -204,9 +322,20 @@ function search(lo, n, m, snakes) {
   let logLen = 1;
   let endD = -1;
 
+  // The cone. U is the cost of some valid edit script (a quick greedy one), so the shortest has D <= U edits, and
+  // a point on diagonal k at round d lies on a path of at most U edits only if d + |k - (n - m)| <= U. Such a cell
+  // reads only cells that pass the same test (or lie past the round's ends), so working the cone alone computes
+  // exactly the values the full search would for every cell that can matter, the end cell included.
+  const U = Math.min(maxEdit, upperBound(A, B, n, m), anchoredBound(A, B, n, m, lineKinds));
+  const endK = n - m;
   for (let d = 1; d <= maxEdit; d++) {
     if (logLen + d + 1 > log.length) log = grow(log, logLen + d + 1);
-    if (round(d, log, logLen - d, logLen, n, m, A, B)) { endD = d; break; }
+    const slack = U - d;
+    const kLo = Math.max(-d, endK - slack);
+    const kHi = Math.min(d, endK + slack);
+    const iLo = (kLo + d + 1) >> 1;
+    const iHi = (kHi + d) >> 1;
+    if (round(d, log, logLen - d, logLen, n, m, A, B, iLo, iHi)) { endD = d; break; }
     logLen += d + 1;
   }
   if (endD < 0) throw new Error('twin-scan: the search ended without reaching both ends');
